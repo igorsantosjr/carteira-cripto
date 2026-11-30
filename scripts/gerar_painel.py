@@ -481,6 +481,191 @@ def calcular_saude_emprestimos(dividas, precos_usd, posicoes):
     return saida
 
 
+# ----------------------------------------------------------------------------
+# Pools de liquidez concentrada (Uniswap v3)
+#
+# Privacidade: a leitura usa SO dados publicos do contrato da pool (preco atual
+# e contadores de taxa por faixa). Nao consulta o NFT da posicao nem a carteira:
+# a liquidez e calculada a partir do deposito e da faixa, que ficam so no
+# estado.enc cifrado. Nada aqui identifica o dono da posicao.
+# ----------------------------------------------------------------------------
+
+RPCS = {"base": ["https://mainnet.base.org", "https://base-rpc.publicnode.com",
+                 "https://base.llamarpc.com"]}
+FABRICA_V3 = {"base": "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"}
+TOKENS = {"base": {"USDC": ("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 6),
+                   "cbBTC": ("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", 8),
+                   "WETH": ("0x4200000000000000000000000000000000000006", 18)}}
+ESTAVEIS = {"USDC", "USDT", "DAI", "USDbC"}
+# Referencia de preco fora da blockchain (reserva se o RPC falhar)
+REF_PRECO = {"cbBTC": ("BTC", "bitcoin", "BTC_USD"), "WETH": ("ETH", "ethereum", "ETH_USD")}
+Q128 = 1 << 128
+M256 = 1 << 256
+
+
+def _eth_call(rede, para, dados):
+    erro = None
+    for rpc in RPCS[rede]:
+        try:
+            corpo = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                                "params": [{"to": para, "data": dados}, "latest"]}).encode()
+            req = urllib.request.Request(rpc, corpo, {"Content-Type": "application/json",
+                                                      "User-Agent": "painel-investimentos/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                res = json.load(r)
+            if "result" in res and res["result"] not in (None, "0x"):
+                return res["result"]
+            erro = res.get("error")
+        except Exception as e:
+            erro = e
+    raise RuntimeError(f"RPC {rede} falhou: {erro}")
+
+
+def _palavra(h, i, com_sinal=False):
+    v = int(h[2 + 64 * i: 2 + 64 * (i + 1)], 16)
+    return v - M256 if com_sinal and v >= (1 << 255) else v
+
+
+def _int24(v):
+    return format(v % M256, "064x")
+
+
+def _ler_pool_onchain(rede, end0, end1, fee, tl, tu):
+    pool = "0x" + _eth_call(rede, FABRICA_V3[rede], "0x1698ee82" + end0[2:].rjust(64, "0")
+                            + end1[2:].rjust(64, "0") + format(fee, "064x"))[-40:]
+    s0 = _eth_call(rede, pool, "0x3850c7bd")
+    fg0 = _palavra(_eth_call(rede, pool, "0xf3058399"), 0)
+    fg1 = _palavra(_eth_call(rede, pool, "0x46141319"), 0)
+    lo = _eth_call(rede, pool, "0xf30dba93" + _int24(tl))
+    hi = _eth_call(rede, pool, "0xf30dba93" + _int24(tu))
+    tick = _palavra(s0, 1, True)
+    # feeGrowthInside, igual ao contrato (aritmetica modulo 2^256)
+    def dentro(g, out_l, out_u):
+        abaixo = out_l if tick >= tl else (g - out_l) % M256
+        acima = out_u if tick < tu else (g - out_u) % M256
+        return (g - abaixo - acima) % M256
+    return {"sqrt": _palavra(s0, 0) / 2 ** 96, "tick": tick,
+            "fgi0": dentro(fg0, _palavra(lo, 2), _palavra(hi, 2)),
+            "fgi1": dentro(fg1, _palavra(lo, 3), _palavra(hi, 3))}
+
+
+def calcular_pools(pools, precos_usd, simular=False):
+    """Valor, composicao e taxas de cada pool. Atualiza a base de taxas no
+    proprio dict (persistida no estado.enc) na primeira leitura."""
+    saida = []
+    for pl in pools or []:
+        rede = pl.get("rede", "base")
+        ta, tb = pl["token0"], pl["token1"]
+        (ea, da), (eb, db) = TOKENS[rede][ta], TOKENS[rede][tb]
+        # Ordem do contrato: token0 e o de menor endereco
+        if int(ea, 16) > int(eb, 16):
+            ta, tb, ea, eb, da, db = tb, ta, eb, ea, db, da
+            dep0, dep1 = float(pl.get("deposito_" + pl["token1"], 0)), float(pl.get("deposito_" + pl["token0"], 0))
+        else:
+            dep0, dep1 = float(pl.get("deposito_" + ta, 0)), float(pl.get("deposito_" + tb, 0))
+        tl, tu = int(pl["tick_min"]), int(pl["tick_max"])
+        fee = int(round(float(pl.get("taxa_pct", 0.05)) * 10000))
+        sa, sb = 1.0001 ** (tl / 2), 1.0001 ** (tu / 2)
+        a0, a1 = dep0 * 10 ** da, dep1 * 10 ** db
+        if pl.get("liquidez"):
+            L = float(pl["liquidez"])
+        elif a0 == 0:
+            L = a1 / (sb - sa)
+        elif a1 == 0:
+            L = a0 * sa * sb / (sb - sa)
+        else:
+            print(f"  [aviso] pool {pl.get('nome')}: deposito nos dois lados exige 'liquidez'")
+            continue
+
+        leitura, fonte = None, "estimado"
+        if not simular:
+            try:
+                leitura = _ler_pool_onchain(rede, ea, eb, fee, tl, tu)
+                fonte = "blockchain"
+            except Exception as e:
+                print(f"  [aviso] leitura on-chain da pool falhou: {e}")
+
+        # Precos em USD dos dois tokens
+        def ref(t):
+            if t in ESTAVEIS:
+                return 1.0
+            r = REF_PRECO.get(t)
+            return precos_usd.get(r[0]) if r else precos_usd.get(t)
+        if leitura:
+            sp = leitura["sqrt"]
+            p_hum = sp * sp * 10 ** (da - db)          # token1 por token0
+            if ta in ESTAVEIS:
+                P0, P1 = 1.0, 1.0 / p_hum
+            elif tb in ESTAVEIS:
+                P0, P1 = p_hum, 1.0
+            else:
+                P0, P1 = ref(ta), ref(tb)
+        else:
+            P0, P1 = ref(ta), ref(tb)
+            if not P0 or not P1:
+                print(f"  [aviso] pool {pl.get('nome')}: sem preco, omitida")
+                continue
+            sp = ((P0 / P1) * 10 ** (db - da)) ** 0.5
+
+        if sp <= sa:
+            q0, q1 = L * (sb - sa) / (sa * sb), 0.0
+        elif sp >= sb:
+            q0, q1 = 0.0, L * (sb - sa)
+        else:
+            q0, q1 = L * (sb - sp) / (sp * sb), L * (sp - sa)
+        q0, q1 = q0 / 10 ** da, q1 / 10 ** db
+
+        # Taxas: L x crescimento do contador da faixa desde a primeira leitura
+        f0 = f1 = 0.0
+        base_data = pl.get("taxas_desde")
+        if leitura:
+            if "base_fgi0" not in pl:
+                pl["base_fgi0"], pl["base_fgi1"] = str(leitura["fgi0"]), str(leitura["fgi1"])
+                pl["taxas_desde"] = base_data = datetime.now(FUSO_BR).strftime("%Y-%m-%d %H:%M")
+            d0 = (leitura["fgi0"] - int(pl["base_fgi0"])) % M256
+            d1 = (leitura["fgi1"] - int(pl["base_fgi1"])) % M256
+            f0, f1 = L * d0 / Q128 / 10 ** da, L * d1 / Q128 / 10 ** db
+        f0 += float(pl.get("taxas_coletadas_" + ta, 0))
+        f1 += float(pl.get("taxas_coletadas_" + tb, 0))
+
+        vol, vol_t = (P1, tb) if ta in ESTAVEIS else (P0, ta)
+        est_t = ta if ta in ESTAVEIS else tb
+        # Faixa expressa no preco do ativo volatil
+        def preco_no_tick(t):
+            ph = 1.0001 ** t * 10 ** (da - db)
+            return 1.0 / ph if ta in ESTAVEIS else ph
+        pmin, pmax = sorted((preco_no_tick(tl), preco_no_tick(tu)))
+        if vol < pmin:
+            status = "abaixo"
+        elif vol > pmax:
+            status = "acima"
+        else:
+            status = "dentro"
+        q_vol, q_est = (q1, q0) if ta in ESTAVEIS else (q0, q1)
+        valor = q0 * P0 + q1 * P1
+        taxas = f0 * P0 + f1 * P1
+        custo = float(pl.get("custo_usd", 0))
+        dias = None
+        if base_data:
+            try:
+                ini = datetime.strptime(base_data[:16], "%Y-%m-%d %H:%M").replace(tzinfo=FUSO_BR)
+                dias = (datetime.now(FUSO_BR) - ini).total_seconds() / 86400
+            except ValueError:
+                pass
+        apr = (taxas / valor * 365 / dias * 100) if (dias and dias >= 1 and valor) else None
+        saida.append({
+            "nome": pl.get("nome", f"{vol_t}/{est_t}"), "protocolo": pl.get("protocolo", "Uniswap v3"),
+            "rede": rede, "taxa_pct": fee / 10000, "status": status, "fonte": fonte,
+            "ativo": vol_t, "estavel": est_t, "preco": vol, "pmin": pmin, "pmax": pmax,
+            "q_vol": q_vol, "q_est": q_est, "valor": valor, "taxas": taxas,
+            "equity": valor + taxas, "custo": custo, "resultado": valor + taxas - custo,
+            "pct_vol": (q_vol * vol / valor * 100) if valor else 0.0,
+            "falta_entrar_pct": ((pmin / vol - 1) * 100) if status == "abaixo" else None,
+            "taxas_desde": base_data, "apr": apr, "caixa": bool(pl.get("caixa")),
+        })
+    return saida
+
+
 def aportes_no_periodo(aportes, inicio_exclusivo, fim_inclusivo):
     """Soma os aportes com data em (inicio, fim]. Serve para descontar dinheiro
     novo de qualquer comparacao de patrimonio: aporte nao e rentabilidade."""
@@ -858,7 +1043,7 @@ def montar_html(ctx):
         hoje_html = f'<b class="{c(var_dia)}">{pct(var_dia)}</b>'
     if vs_btc:
         dif = vs_btc[0] - vs_btc[1]
-        btc_html = f'<b class="{c(dif)}">{num(dif, 1).replace("-", "−")} pp</b>'
+        btc_html = f'<b class="{c(dif)}">{("+" if dif >= 0 else "−") + num(abs(dif), 1)} pp</b>'
     else:
         btc_html = '<b class="mu">—</b>'
 
@@ -939,6 +1124,48 @@ def montar_html(ctx):
       <div><dt>Folga</dt><dd class="{'dn' if em['status']=='critico' else ('am' if em['status']=='atencao' else '')}">{dist_txt}</dd></div>
     </dl>{destino_html}
     <p class="foot">{em['plataforma']} · {em['ticker_divida']} emprestado contra {em['garantia_nome']}</p>{avisos_html}
+  </section>""")
+
+    # ---------------------------------------------------------------- pools
+    for pl in ctx.get("pools") or []:
+        rot = {"dentro": ("Rendendo", "up"), "abaixo": ("Fora · abaixo", "am"),
+               "acima": ("Fora · acima", "am")}[pl["status"]]
+        span = pl["pmax"] - pl["pmin"]
+        marca = min(max((pl["preco"] - pl["pmin"]) / span * 100, 0), 100) if span else 0
+        casas = 0 if pl["preco"] >= 1000 else 2
+        if pl["status"] == "abaixo":
+            nota = (f'{pl["ativo"]} precisa subir {num(pl["falta_entrar_pct"], 2)}% '
+                    f'para voltar a render taxas.')
+        elif pl["status"] == "acima":
+            nota = f'Tudo virou {pl["estavel"]}: a posição parou de render taxas.'
+        else:
+            nota = f'Gerando taxas de {num(pl["taxa_pct"], 2)}% sobre as trocas.'
+        apr_txt = f'{num(pl["apr"], 1)}% a.a.' if pl["apr"] is not None else "—"
+        desde = pl["taxas_desde"]
+        desde_txt = f" desde {desde[8:10]}/{desde[5:7]}" if desde else ""
+        fonte_txt = "leitura on-chain" if pl["fonte"] == "blockchain" else "estimado (sem leitura on-chain)"
+        rotulo_tit = "Caixa rendendo" if pl["caixa"] else "Pool de liquidez"
+        cards_risco.append(f"""
+  <section class="card pool p-{rot[1]}">
+    <div class="row">
+      <b>{rotulo_tit} · {pl['nome']}</b>
+      <span class="pill {rot[1]}">{rot[0]}</span>
+    </div>
+    <div class="row big2">
+      <span class="mono">{usd(pl['equity'])}</span>
+      <span class="vs {c(pl['resultado'])}">{usd(pl['resultado'])} vs custo</span>
+    </div>
+    <div class="rng"><i class="rm" style="left:{marca:.1f}%"></i></div>
+    <div class="row mu sm mono"><span>{num(pl['pmin'], casas)}</span><span>{pl['ativo']} {num(pl['preco'], casas)}</span><span>{num(pl['pmax'], casas)}</span></div>
+    <div class="cmp"><span style="width:{pl['pct_vol']:.1f}%"></span></div>
+    <div class="row mu sm"><span>{pl['ativo']} {num(pl['pct_vol'], 0)}%</span><span>{pl['estavel']} {num(100 - pl['pct_vol'], 0)}%</span></div>
+    <dl class="mini c3">
+      <div><dt>{pl['ativo']}</dt><dd>{num(pl['q_vol'], 6 if pl['q_vol'] < 1 else 4)}</dd></div>
+      <div><dt>{pl['estavel']}</dt><dd>{num(pl['q_est'], 2)}</dd></div>
+      <div><dt>Taxas{desde_txt}</dt><dd class="{'up' if pl['taxas'] > 0 else ''}">{usd(pl['taxas'])}</dd></div>
+    </dl>
+    <p class="foot">{nota} Taxas anualizadas: {apr_txt}</p>
+    <p class="foot">{pl['protocolo']} · {pl['rede'].capitalize()} · {num(pl['taxa_pct'], 2)}% · {fonte_txt}</p>
   </section>""")
 
     # ---------------------------------------------------------------- posicoes
@@ -1028,6 +1255,10 @@ def montar_html(ctx):
                                    f"({num(abs(em['dist_liq_pct']), 1)}% de folga)."))
         elif em["status"] == "incompleto":
             alertas.append(("mu", f"Empréstimo {em['plataforma']}: faltam dados para calcular a liquidação."))
+    for pl in ctx.get("pools") or []:
+        if pl["status"] != "dentro":
+            alertas.append(("am", f"Pool {pl['nome']} fora da faixa ({'abaixo' if pl['status'] == 'abaixo' else 'acima'}): "
+                                  f"sem render taxas no momento."))
     if not alertas:
         alertas.append(("up", "Nenhum alerta: concentração, queda diária, peg e liquidações dentro do normal."))
     html_alertas = "".join(f'<li><i class="dot {k}"></i><span>{t}</span></li>' for k, t in alertas)
@@ -1039,7 +1270,7 @@ def montar_html(ctx):
                        f'<b class="{c(vs_btc[0])}">{pct(vs_btc[0], 1)}</b></span>'
                        f'<span><i style="background:#F7931A"></i>Bitcoin '
                        f'<b class="{c(vs_btc[1])}">{pct(vs_btc[1], 1)}</b></span>'
-                       f'<span class="{c(dif)}">{num(dif, 1).replace("-", "−")} pp</span></div>')
+                       f'<span class="{c(dif)}">{("+" if dif >= 0 else "−") + num(abs(dif), 1)} pp</span></div>')
 
     mercado = " · ".join(f'{pos["ticker"]} <b>{num(pos["preco_usd"], 2)}</b>' for pos in p["posicoes"])
 
@@ -1118,6 +1349,13 @@ def montar_html(ctx):
   .pill.up{{background:rgba(63,203,140,.14)}} .pill.am{{background:rgba(232,184,75,.16)}} .pill.dn{{background:rgba(242,107,107,.16)}}
   .big2{{margin-top:6px;align-items:baseline;justify-content:flex-start;gap:10px}}
   .big2 .mono{{font-size:24px;font-weight:700}}
+  .pool.p-am{{border-color:rgba(232,184,75,.38)}} .pool.p-up{{border-color:rgba(63,203,140,.32)}}
+  .pool b{{font-size:13.5px}}
+  .pool .vs{{font-family:var(--mono);font-size:12.5px;white-space:nowrap}}
+  .rng{{position:relative;height:8px;border-radius:4px;margin:12px 0 5px;background:linear-gradient(90deg,#1f4e82,var(--az))}}
+  .rng .rm{{position:absolute;top:-4px;width:4px;height:16px;border-radius:2px;background:var(--t);transform:translateX(-50%);box-shadow:0 0 0 2px #0F1420}}
+  .cmp{{height:6px;border-radius:3px;margin:10px 0 5px;background:#2b3550;overflow:hidden}}
+  .cmp span{{display:block;height:100%;background:#E8B84B}}
   .ltvbar{{position:relative;height:8px;background:#0a0e16;border-radius:4px;margin:8px 0 2px}}
   .ltvbar span{{position:absolute;left:0;top:0;height:100%;border-radius:4px;background:linear-gradient(90deg,var(--up),var(--am) 70%,var(--dn))}}
   .ltvbar .lim{{position:absolute;top:-4px;width:3px;height:16px;background:var(--dn);border-radius:2px;transform:translateX(-50%)}}
@@ -1230,6 +1468,12 @@ def montar_html(ctx):
 def main():
     simular = "--simular" in sys.argv
 
+    # Repositorio publico = logs do Actions publicos. La, nada de valores,
+    # tickers ou enderecos na saida: so uma linha de status no fim.
+    silencioso = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("PAINEL_LOG") != "detalhado"
+    if silencioso:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+
     with open(ARQ_DADOS, encoding="utf-8") as f:
         dados = json.load(f)
 
@@ -1245,6 +1489,13 @@ def main():
                            "coingecko_id": dv.get("coingecko_id"),
                            "cryptocom_par": dv.get("cryptocom_par")})
             tickers_slots.add(dv["mercado"])
+    # Preco de referencia do ativo da pool (reserva se a leitura on-chain falhar)
+    for pl in dados.get("pools", []):
+        for t in (pl["token0"], pl["token1"]):
+            r = REF_PRECO.get(t)
+            if r and r[0] not in tickers_slots:
+                extras.append({"ticker": r[0], "coingecko_id": r[1], "cryptocom_par": r[2]})
+                tickers_slots.add(r[0])
 
     precos_usd, cambio, fonte_cambio = coletar_precos(slots + extras, simular=simular)
     calc = calcular(slots, precos_usd, cambio)
@@ -1254,15 +1505,20 @@ def main():
     equity_deriv = sum(d["equity"] for d in derivativos)
     custo_deriv = sum(d["custo_base"] for d in derivativos)
 
+    # Pools de liquidez: valor das moedas + taxas ainda nao coletadas
+    pools = calcular_pools(dados.get("pools"), precos_usd, simular=simular)
+    equity_pools = sum(p["equity"] for p in pools)
+    custo_pools = sum(p["custo"] for p in pools)
+
     # Dividas (passivos) — emprestimos DeFi com garantia
     dividas = dados.get("dividas", [])
     total_dividas = sum(d["valor_usd"] for d in dividas)
-    patrimonio_bruto = round(calc["patrimonio"] + equity_deriv, 2)
+    patrimonio_bruto = round(calc["patrimonio"] + equity_deriv + equity_pools, 2)
     patrimonio_liquido = round(patrimonio_bruto - total_dividas, 2)
 
     # O capital que virou margem ja era do investidor (saiu do caixa), entao
     # continua contando como aportado — so mudou de lugar.
-    total_aportado = round(calc["total_aportado"] + custo_deriv, 2)
+    total_aportado = round(calc["total_aportado"] + custo_deriv + custo_pools, 2)
 
     # Lucro e rentabilidade sobre o patrimonio liquido
     lucro_liquido = round(patrimonio_liquido - total_aportado, 2)
@@ -1334,6 +1590,7 @@ def main():
         "abertura": historico[0]["patrimonio"] if historico else None,
         "abertura_data": historico[0]["data"] if historico else None,
         "derivativos": derivativos,
+        "pools": pools,
         "total_aportado": total_aportado,
         "dividas": dividas,
         "total_dividas": total_dividas,
@@ -1390,6 +1647,12 @@ def main():
         else:
             print("  Liquidacao:       desconhecida (falta ltv_liquidacao_pct ou garantia_qtd)")
 
+    for pl in pools:
+        print(f"\nPOOL {pl['nome']} ({pl['protocolo']}, {pl['rede']}) [{pl['status']}] {pl['fonte']}")
+        print(f"  Composicao:       {num(pl['q_vol'], 7)} {pl['ativo']} + {num(pl['q_est'], 2)} {pl['estavel']}")
+        print(f"  Valor + taxas:    {usd(pl['equity'])}  (taxas {usd(pl['taxas'])})")
+        print(f"  Faixa:            {num(pl['pmin'], 2)} a {num(pl['pmax'], 2)} | atual {num(pl['preco'], 2)}")
+
     # Exposicao total ao ativo: a vista + alavancado. Uma queda atinge os dois
     # ao mesmo tempo, entao o numero isolado da tabela subestima o risco.
     for dv in derivativos:
@@ -1401,6 +1664,9 @@ def main():
                   f"= {num(a_vista + dv['tamanho'], 4)} {dv['mercado']}")
 
     print(f"\nGerado: {ARQ_SAIDA}")
+    if silencioso:
+        sys.stdout = sys.__stdout__
+        print("Painel gerado (log silencioso: valores ficam so no painel cifrado).")
 
 
 if __name__ == "__main__":
