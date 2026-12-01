@@ -645,6 +645,10 @@ def calcular_pools(pools, precos_usd, simular=False):
         valor = q0 * P0 + q1 * P1
         taxas = f0 * P0 + f1 * P1
         custo = float(pl.get("custo_usd", 0))
+        # Valor das moedas no momento do deposito: base para medir a pool em si
+        # (o custo pode incluir taxas de conversao pagas antes de entrar).
+        entrada = float(pl.get("valor_entrada_usd") or custo or 0)
+        valoriz = valor - entrada
         dias = None
         if base_data:
             try:
@@ -659,6 +663,10 @@ def calcular_pools(pools, precos_usd, simular=False):
             "ativo": vol_t, "estavel": est_t, "preco": vol, "pmin": pmin, "pmax": pmax,
             "q_vol": q_vol, "q_est": q_est, "valor": valor, "taxas": taxas,
             "equity": valor + taxas, "custo": custo, "resultado": valor + taxas - custo,
+            "entrada": entrada, "valoriz": valoriz, "total_pool": valoriz + taxas,
+            "valoriz_pct": (valoriz / entrada * 100) if entrada else 0.0,
+            "taxas_pct": (taxas / entrada * 100) if entrada else 0.0,
+            "total_pool_pct": ((valoriz + taxas) / entrada * 100) if entrada else 0.0,
             "pct_vol": (q_vol * vol / valor * 100) if valor else 0.0,
             "falta_entrar_pct": ((pmin / vol - 1) * 100) if status == "abaixo" else None,
             "taxas_desde": base_data, "apr": apr, "caixa": bool(pl.get("caixa")),
@@ -1145,6 +1153,10 @@ def montar_html(ctx):
         desde_txt = f" desde {desde[8:10]}/{desde[5:7]}" if desde else ""
         fonte_txt = "leitura on-chain" if pl["fonte"] == "blockchain" else "estimado (sem leitura on-chain)"
         rotulo_tit = "Caixa rendendo" if pl["caixa"] else "Pool de liquidez"
+        custo_txt = ""
+        if pl["custo"] and abs(pl["custo"] - pl["entrada"]) >= 0.01:
+            custo_txt = (f'<p class="foot">Custo do caixa {usd(pl["custo"])} (inclui {usd(pl["custo"] - pl["entrada"])} '
+                         f'de conversão) · resultado <span class="{c(pl["resultado"])}">{usd(pl["resultado"])}</span></p>')
         cards_risco.append(f"""
   <section class="card pool p-{rot[1]}">
     <div class="row">
@@ -1153,18 +1165,23 @@ def montar_html(ctx):
     </div>
     <div class="row big2">
       <span class="mono">{usd(pl['equity'])}</span>
-      <span class="vs {c(pl['resultado'])}">{usd(pl['resultado'])} vs custo</span>
+      <span class="vs {c(pl['total_pool'])}">{pct(pl['total_pool_pct'])} na pool</span>
     </div>
     <div class="rng"><i class="rm" style="left:{marca:.1f}%"></i></div>
     <div class="row mu sm mono"><span>{num(pl['pmin'], casas)}</span><span>{pl['ativo']} {num(pl['preco'], casas)}</span><span>{num(pl['pmax'], casas)}</span></div>
     <div class="cmp"><span style="width:{pl['pct_vol']:.1f}%"></span></div>
     <div class="row mu sm"><span>{pl['ativo']} {num(pl['pct_vol'], 0)}%</span><span>{pl['estavel']} {num(100 - pl['pct_vol'], 0)}%</span></div>
+    <dl class="mini c3 rend">
+      <div><dt>Valorização</dt><dd class="{c(pl['valoriz'])}">{usd(pl['valoriz'])}<small>{pct(pl['valoriz_pct'])}</small></dd></div>
+      <div><dt>Taxas{desde_txt}</dt><dd class="{'up' if pl['taxas'] > 0 else ''}">{usd(pl['taxas'])}<small>{pct(pl['taxas_pct'])}</small></dd></div>
+      <div><dt>Total</dt><dd class="{c(pl['total_pool'])}">{usd(pl['total_pool'])}<small>{pct(pl['total_pool_pct'])}</small></dd></div>
+    </dl>
     <dl class="mini c3">
       <div><dt>{pl['ativo']}</dt><dd>{num(pl['q_vol'], 6 if pl['q_vol'] < 1 else 4)}</dd></div>
       <div><dt>{pl['estavel']}</dt><dd>{num(pl['q_est'], 2)}</dd></div>
-      <div><dt>Taxas{desde_txt}</dt><dd class="{'up' if pl['taxas'] > 0 else ''}">{usd(pl['taxas'])}</dd></div>
+      <div><dt>Entrada</dt><dd>{usd(pl['entrada'])}</dd></div>
     </dl>
-    <p class="foot">{nota} Taxas anualizadas: {apr_txt}</p>
+    <p class="foot">{nota} Taxas anualizadas: {apr_txt}</p>{custo_txt}
     <p class="foot">{pl['protocolo']} · {pl['rede'].capitalize()} · {num(pl['taxa_pct'], 2)}% · {fonte_txt}</p>
   </section>""")
 
@@ -1351,6 +1368,8 @@ def montar_html(ctx):
   .big2 .mono{{font-size:24px;font-weight:700}}
   .pool.p-am{{border-color:rgba(232,184,75,.38)}} .pool.p-up{{border-color:rgba(63,203,140,.32)}}
   .pool b{{font-size:13.5px}}
+  .rend dd small{{display:block;font-size:11.5px;margin-top:1px}}
+  .rend{{padding-bottom:10px;border-bottom:1px solid rgba(255,255,255,.07)}}
   .pool .vs{{font-family:var(--mono);font-size:12.5px;white-space:nowrap}}
   .rng{{position:relative;height:8px;border-radius:4px;margin:12px 0 5px;background:linear-gradient(90deg,#1f4e82,var(--az))}}
   .rng .rm{{position:absolute;top:-4px;width:4px;height:16px;border-radius:2px;background:var(--t);transform:translateX(-50%);box-shadow:0 0 0 2px #0F1420}}
@@ -1651,6 +1670,8 @@ def main():
         print(f"\nPOOL {pl['nome']} ({pl['protocolo']}, {pl['rede']}) [{pl['status']}] {pl['fonte']}")
         print(f"  Composicao:       {num(pl['q_vol'], 7)} {pl['ativo']} + {num(pl['q_est'], 2)} {pl['estavel']}")
         print(f"  Valor + taxas:    {usd(pl['equity'])}  (taxas {usd(pl['taxas'])})")
+        print(f"  Na pool:          valorizacao {usd(pl['valoriz'])} ({pct(pl['valoriz_pct'])}) "
+              f"+ taxas {usd(pl['taxas'])} = {usd(pl['total_pool'])} ({pct(pl['total_pool_pct'])})")
         print(f"  Faixa:            {num(pl['pmin'], 2)} a {num(pl['pmax'], 2)} | atual {num(pl['preco'], 2)}")
 
     # Exposicao total ao ativo: a vista + alavancado. Uma queda atinge os dois
