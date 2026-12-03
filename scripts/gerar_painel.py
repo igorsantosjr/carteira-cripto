@@ -374,6 +374,10 @@ def calcular_derivativos(derivativos, precos_usd):
         tam = float(dv["tamanho"])
         entrada = float(dv["preco_entrada"])
         margem = float(dv["margem_usd"])
+        # Em margem cruzada a conta pode ter mais colateral que a margem da
+        # posicao: e esse colateral (+ resultado) que pertence ao investidor.
+        colateral = float(dv.get("colateral_usd") or margem)
+        funding = float(dv.get("funding_usd") or 0.0)
         curto = str(dv.get("direcao", "long")).lower() == "short"
         sinal = -1.0 if curto else 1.0
         pnl = (preco - entrada) * tam * sinal
@@ -390,6 +394,8 @@ def calcular_derivativos(derivativos, precos_usd):
             "preco_atual": preco,
             "nocional": tam * preco,
             "margem": margem,
+            "colateral": colateral,
+            "funding": funding,
             # Quanto do capital proprio esta imobilizado aqui (custo de aquisicao
             # dos USDC que viraram margem) — entra no total aportado.
             "custo_base": float(dv.get("custo_base_usd", margem)),
@@ -397,7 +403,7 @@ def calcular_derivativos(derivativos, precos_usd):
             "modo_margem": dv.get("modo_margem", ""),
             "pnl": pnl,
             "roe": (pnl / margem * 100) if margem else 0.0,
-            "equity": margem + pnl,
+            "equity": colateral + pnl + funding,
             "preco_liquidacao": liq,
             "dist_liq_pct": dist,
         })
@@ -1080,7 +1086,7 @@ def montar_html(ctx):
       <div><dt>Margem</dt><dd>{num(dv['margem'], 2)}</dd></div>
       <div><dt>Nocional</dt><dd>{num(dv['nocional'], 0)}</dd></div>
     </dl>
-    <p class="foot">{dv['plataforma']} · conta no patrimônio: <span class="nw">{usd(dv['equity'])}</span> (margem + resultado)</p>
+    <p class="foot">{dv['plataforma']} · conta no patrimônio: <span class="nw">{usd(dv['equity'])}</span> ({'colateral ' + usd(dv['colateral']) + ' + resultado' if dv['colateral'] != dv['margem'] else 'margem + resultado'})</p>
   </section>""")
 
     # ------------------------------------------------- saude do emprestimo
@@ -1645,7 +1651,8 @@ def main():
         print(f"  Nocional:         {usd(dv['nocional'])}  (NAO entra no patrimonio)")
         print(f"  Margem:           {usd(dv['margem'])}")
         print(f"  PnL:              {usd(dv['pnl'])} ({pct(dv['roe'])} ROE)")
-        print(f"  Entra no patrim.: {usd(dv['equity'])}  (margem + PnL)")
+        print(f"  Colateral:        {usd(dv['colateral'])}")
+        print(f"  Entra no patrim.: {usd(dv['equity'])}  (colateral + PnL + funding)")
         if dv.get("dist_liq_pct") is not None:
             q = abs(dv["dist_liq_pct"])
             risco = "CRITICO" if q <= 15 else ("atencao" if q <= 30 else "ok")
