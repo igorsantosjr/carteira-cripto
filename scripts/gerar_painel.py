@@ -1543,7 +1543,11 @@ def main():
 
     # O capital que virou margem ja era do investidor (saiu do caixa), entao
     # continua contando como aportado — so mudou de lugar.
-    total_aportado = round(calc["total_aportado"] + custo_deriv + custo_pools, 2)
+    # Perdas realizadas (ex.: garantia vendida numa liquidacao): o ativo saiu da
+    # carteira, mas o dinheiro investido nele continua contando como aportado,
+    # senao a perda sumiria da conta em vez de aparecer no resultado.
+    custo_realizado = sum(float(r.get("custo_usd", 0)) for r in dados.get("realizados", []))
+    total_aportado = round(calc["total_aportado"] + custo_deriv + custo_pools + custo_realizado, 2)
 
     # Lucro e rentabilidade sobre o patrimonio liquido
     lucro_liquido = round(patrimonio_liquido - total_aportado, 2)
